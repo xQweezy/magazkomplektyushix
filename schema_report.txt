@@ -1,0 +1,65 @@
+СНИМОК СХЕМЫ БАЗЫ ДАННЫХ
+============================================================
+
+Таблица: _SchemaInfo
+   - Версия                   VARCHAR      null=Y
+   - ДатаСоздания             DATETIME     null=Y
+   строк: 1
+
+Таблица: Заказ
+   - НомерЗаказа              COUNTER      null=N
+   - КодПокупателя            INTEGER      null=Y
+   - ДатаЗаказа               DATETIME     null=Y
+   - СпособОплаты             VARCHAR      null=Y
+   - СуммаЗаказа              CURRENCY     null=Y
+   - СтатусЗаказа             VARCHAR      null=Y
+   UNIQUE   Index_D589EB64_54AF_45C2 (НомерЗаказа)
+   index    fk_Заказ_1             (КодПокупателя)
+   index    ix_order_buyer         (КодПокупателя)
+   index    ix_order_date          (ДатаЗаказа)
+   строк: 8
+
+Таблица: Категория
+   - КодКатегории             COUNTER      null=N
+   - Название                 VARCHAR      null=Y
+   - Описание                 VARCHAR      null=Y
+   UNIQUE   Index_BF0521CE_730D_4A6E (КодКатегории)
+   UNIQUE   uq_kategoriya          (Название)
+   строк: 7
+
+Таблица: ПозицияЗаказа
+   - КодПозиции               COUNTER      null=N
+   - НомерЗаказа              INTEGER      null=Y
+   - КодТовара                INTEGER      null=Y
+   - Количество               INTEGER      null=Y
+   - ЦенаПозиции              CURRENCY     null=Y
+   UNIQUE   Index_DBE833CD_FE7B_4241 (КодПозиции)
+   index    fk_ПозицияЗаказа_1     (НомерЗаказа)
+   index    fk_ПозицияЗаказа_2     (КодТовара)
+   index    ix_item_order          (НомерЗаказа)
+   index    ix_item_product        (КодТовара)
+   строк: 15
+
+Таблица: Покупатель
+   - КодПокупателя            COUNTER      null=N
+   - ФИО                      VARCHAR      null=Y
+   - Почта                    VARCHAR      null=Y
+   - Пароль                   VARCHAR      null=Y
+   - Телефон                  VARCHAR      null=Y
+   - ДатаРождения             DATETIME     null=Y
+   UNIQUE   Index_BB07E719_3EDB_4595 (КодПокупателя)
+   UNIQUE   uq_pochta              (Почта)
+   строк: 8
+
+Таблица: Товар
+   - КодТовара                COUNTER      null=N
+   - КодКатегории             INTEGER      null=Y
+   - Название                 VARCHAR      null=Y
+   - Производитель            VARCHAR      null=Y
+   - Характеристики           VARCHAR      null=Y
+   - Цена                     CURRENCY     null=Y
+   - Остаток                  INTEGER      null=Y
+   UNIQUE   Index_48711E27_C1AE_4BBD (КодТовара)
+   index    fk_Товар_1             (КодКатегории)
+   index    ix_tovar_kategoriya    (КодКатегории)
+   строк: 12

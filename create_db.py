@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db_builder import (
-    build_database, write_schema_version, counter, text, integer, currency, datetime_,
+    build_database, write_schema_version, dump_schema, counter, text, integer, currency, datetime_,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +39,9 @@ TABLES = [
             datetime_("ДатаРождения"),
         ],
         "primary_key": "КодПокупателя",
+        "indexes": [
+            {"columns": ["Почта"], "unique": True, "name": "uq_pochta"},
+        ],
         "rows": [
             ("Тимофеев Демьян Маркович", "wizi-banike39@mail.ru", DEMO_PASSWORD_HASH,
              "+7 (912) 341-22-10", "1996-05-14 00:00:00"),
@@ -67,6 +70,9 @@ TABLES = [
             text("Описание"),
         ],
         "primary_key": "КодКатегории",
+        "indexes": [
+            {"columns": ["Название"], "unique": True, "name": "uq_kategoriya"},
+        ],
         "rows": [
             ("Процессоры", "CPU для настольных ПК, сокеты Intel и AMD"),
             ("Видеокарты", "Дискретные GPU для игр и работы"),
@@ -92,6 +98,9 @@ TABLES = [
         "primary_key": "КодТовара",
         "foreign_keys": [
             {"column": "КодКатегории", "ref_table": "Категория", "ref_column": "КодКатегории"},
+        ],
+        "indexes": [
+            {"columns": ["КодКатегории"], "name": "ix_tovar_kategoriya"},
         ],
         "rows": [
             (1, "Intel Core i5-14600KF", "Intel", "14 ядер, 5.3 ГГц, LGA1700", 27990.0, 18),
@@ -123,6 +132,10 @@ TABLES = [
         "foreign_keys": [
             {"column": "КодПокупателя", "ref_table": "Покупатель", "ref_column": "КодПокупателя"},
         ],
+        "indexes": [
+            {"columns": ["КодПокупателя"], "name": "ix_order_buyer"},
+            {"columns": ["ДатаЗаказа"], "name": "ix_order_date"},
+        ],
         "rows": [
             (1, "2026-05-10 00:00:00", "Карта", 97980.0, "Оплачен"),
             (2, "2026-05-12 00:00:00", "Наличные", 18990.0, "Оплачен"),
@@ -149,6 +162,10 @@ TABLES = [
             {"column": "НомерЗаказа", "ref_table": "Заказ", "ref_column": "НомерЗаказа"},
             {"column": "КодТовара", "ref_table": "Товар", "ref_column": "КодТовара"},
         ],
+        "indexes": [
+            {"columns": ["НомерЗаказа"], "name": "ix_item_order"},
+            {"columns": ["КодТовара"], "name": "ix_item_product"},
+        ],
         "rows": [
             (1, 1, 1, 27990.0),
             (1, 3, 1, 69990.0),
@@ -173,4 +190,5 @@ TABLES = [
 if __name__ == "__main__":
     build_database(DB_PATH, TABLES)
     write_schema_version(DB_PATH)
+    dump_schema(DB_PATH, os.path.join(BASE_DIR, "schema_report.txt"))
     print("База создана:", DB_PATH)
