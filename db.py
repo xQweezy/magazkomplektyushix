@@ -2,42 +2,30 @@
 """
 Слой доступа к данным магазина компьютерных комплектующих «PIXEL PARTS».
 
-Здесь собраны ВСЕ SQL-запросы приложения к СУБД Microsoft Access
-(файл Комплектующие.mdb). База содержит пять таблиц:
+Здесь собраны все SQL-запросы приложения к Microsoft Access
+(файл Комплектующие.mdb). В базе пять таблиц: Покупатель, Категория,
+Товар, Заказ, ПозицияЗаказа.
 
-    Покупатель    (КодПокупателя, ФИО, Почта, Пароль, Телефон, ДатаРождения)
-    Категория     (КодКатегории, Название, Описание)
-    Товар         (КодТовара, КодКатегории, Название, Производитель,
-                   Характеристики, Цена, Остаток)
-    Заказ         (НомерЗаказа, КодПокупателя, ДатаЗаказа, СпособОплаты,
-                   СуммаЗаказа, СтатусЗаказа)
-    ПозицияЗаказа (КодПозиции, НомерЗаказа, КодТовара, Количество, ЦенаПозиции)
+Используются выборки с условиями, соединения таблиц, агрегаты и
+группировки, топ-N, подзапросы, а оформление заказа идёт транзакцией
+(заказ + позиция + списание остатка).
 
-Модуль демонстрирует основные возможности SQL:
-  - простые параметризованные выборки (WHERE ... = ?);
-  - многотабличные соединения (INNER/LEFT JOIN);
-  - агрегатные функции (COUNT, SUM, AVG, MIN, MAX);
-  - группировки (GROUP BY ... HAVING ... ORDER BY);
-  - топ-N выборки (в Access — TOP N в списке SELECT);
-  - подзапросы в скобках (в т.ч. проверка целостности данных);
-  - многошаговые операции с транзакцией (заказ + позиция заказа).
+Ещё здесь проверка совместимости комплектующих: сокет процессора
+сверяется с сокетом материнской платы.
 
-Приложение (app.py) не содержит SQL: оно вызывает функции этого модуля.
-Так разделяются «что хранится в БД» (здесь) и «как это показывается»
-(шаблоны Jinja2).
+Приложение (app.py) SQL не содержит — оно вызывает функции этого модуля.
 """
-import os
 import pyodbc
 from werkzeug.security import generate_password_hash, check_password_hash
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "Комплектующие.mdb")
-# Строка подключения к Access через ODBC-драйвер
+import config
+
+# Путь к базе берётся из конфигурации (.env / переменные среды)
+DB_PATH = config.DB_PATH
 CONN_STR = f"Driver={{Microsoft Access Driver (*.mdb, *.accdb)}};DBQ={DB_PATH};"
 
 
 def _connect():
-    """Открыть соединение с базой Access."""
     return pyodbc.connect(CONN_STR)
 
 
@@ -53,7 +41,7 @@ def _fetch(sql, params=(), one=False):
 
 
 def _fmt_date(value):
-    """Дата из СУБД в вид ДД.ММ.ГГГГ (пустая строка, если даты нет)."""
+    """Дата из базы в вид ДД.ММ.ГГГГ (пусто, если даты нет)."""
     return value.strftime('%d.%m.%Y') if value else ""
 
 
@@ -63,32 +51,25 @@ def _fmt_money(value):
 
 
 # ---------------------------------------------------------------------------
-# Выборки для витрины и формы заказа
+# Витрина и форма заказа
 # ---------------------------------------------------------------------------
 
 def get_product_prices():
     """
     Цены товаров: словарь {код товара: цена}.
 
-    Простая выборка из одной таблицы. Используется при оформлении заказа,
-    чтобы сумма считалась по актуальной цене из СУБД, а не по данным клиента.
+    Нужен при оформлении заказа, чтобы сумма считалась по цене из базы,
+    а не по данным клиента.
     """
     rows = _fetch("SELECT [КодТовара], [Цена] FROM [Товар]")
     return {int(r[0]): float(r[1]) for r in rows if r is not None}
 
 
 def get_catalog():
-    """
-    Каталог комплектующих для витрины.
-
-    Демонстрирует LEFT JOIN таблиц [Товар] и [Категория]: код категории
-    заменяется её названием прямо в СУБД (LEFT — товар без категории
-    всё равно попадёт в каталог). Дополнительно возвращаются
-    производитель и текстовые характеристики товара.
-    """
+    """Каталог комплектующих: LEFT JOIN [Товар] + [Категория]."""
     sql = """
         SELECT t.[КодТовара], t.[Название], k.[Название] AS [Категория],
-               t.[Производитель], t.[Характеристики],
+               t.[Производитель], t.[Характеристики], t.[Сокет], t.[Чипсет],
                t.[Цена], t.[Остаток]
         FROM [Товар] t
         LEFT JOIN [Категория] k ON t.[КодКатегории] = k.[КодКатегории]
@@ -101,22 +82,19 @@ def get_catalog():
         "category": str(r[2]) if r[2] is not None else "—",
         "manufacturer": str(r[3]) if r[3] is not None else "—",
         "specs": str(r[4]) if r[4] is not None else "—",
-        "price": float(r[5]) if r[5] is not None else 0.0,
-        "stock": int(r[6]) if r[6] is not None else 0,
+        "socket": str(r[5]) if r[5] is not None else "",
+        "chipset": str(r[6]) if r[6] is not None else "",
+        "price": float(r[7]) if r[7] is not None else 0.0,
+        "stock": int(r[8]) if r[8] is not None else 0,
     } for r in rows]
 
 
 # ---------------------------------------------------------------------------
-# Сложные выборки: заказы и их состав
+# Заказы и их состав
 # ---------------------------------------------------------------------------
 
 def get_all_orders():
-    """
-    Журнал всех заказов магазина.
-
-    Демонстрирует INNER JOIN двух таблиц ([Заказ] + [Покупатель]):
-    код покупателя заменяется его ФИО прямо в СУБД.
-    """
+    """Журнал всех заказов: INNER JOIN [Заказ] + [Покупатель]."""
     sql = """
         SELECT z.[НомерЗаказа], p.[ФИО], z.[ДатаЗаказа], z.[СпособОплаты],
                z.[СуммаЗаказа], z.[СтатусЗаказа]
@@ -136,13 +114,7 @@ def get_all_orders():
 
 
 def get_order_items(order_id):
-    """
-    СОСТАВ одного заказа: какие комплектующие и в каком количестве куплены.
-
-    Демонстрирует INNER JOIN таблиц [ПозицияЗаказа] + [Товар] с фильтром
-    по параметру (?): коды товаров заменяются названиями прямо в СУБД.
-    Результат используется для раскрытия состава заказа в личном кабинете.
-    """
+    """Состав одного заказа: INNER JOIN [ПозицияЗаказа] + [Товар] по параметру."""
     sql = """
         SELECT p.[КодПозиции], t.[Название], k.[Название] AS [Категория],
                t.[Производитель], p.[Количество], p.[ЦенаПозиции]
@@ -164,7 +136,7 @@ def get_order_items(order_id):
 
 
 def get_buyer_id_by_email(email):
-    """Найти код покупателя по почте. Параметризованный запрос (? — защита от инъекций)."""
+    """Код покупателя по почте. Параметризованный запрос (? — защита от инъекций)."""
     row = _fetch("SELECT [КодПокупателя] FROM [Покупатель] WHERE [Почта] = ?",
                  (str(email),), one=True)
     return int(row[0]) if row and row[0] is not None else None
@@ -172,11 +144,10 @@ def get_buyer_id_by_email(email):
 
 def get_buyer_orders(buyer_id):
     """
-    Заказы конкретного покупателя ВМЕСТЕ с составом каждого заказа.
+    Заказы покупателя вместе с составом каждого.
 
-    Основной запрос — параметризованная выборка из [Заказ]; для каждого
-    заказа отдельным запросом (get_order_items) подтягивается его состав.
-    Так в личном кабинете видно не только сумму, но и что именно куплено.
+    Основная выборка — из [Заказ]; для каждого заказа состав подтягивается
+    отдельным запросом get_order_items.
     """
     sql = """
         SELECT [НомерЗаказа], [ДатаЗаказа], [СпособОплаты],
@@ -201,6 +172,74 @@ def get_buyer_orders(buyer_id):
 
 
 # ---------------------------------------------------------------------------
+# Проверка совместимости комплектующих
+# ---------------------------------------------------------------------------
+
+def check_compatibility(socket, chipset):
+    """
+    Совместимы ли процессор и материнская плата.
+
+    Сверяем сокет процессора с сокетом платы: LGA1700 совместим только
+    с LGA1700, AM5 — с AM5. В данных сокет процессора лежит в Товар.Сокет,
+    сокет платы — в Товар.Чипсет.
+
+    Возвращает словарь с полями compatible, socket, chipset и message.
+    """
+    cpu_socket = str(socket or '').strip().upper()
+    board_chipset = str(chipset or '').strip().upper()
+
+    if not cpu_socket or not board_chipset:
+        return {"compatible": False, "socket": cpu_socket, "chipset": board_chipset,
+                "message": "Не удалось определить сокет процессора или платы"}
+
+    # Сокет платы может быть составным («LGA1700, DDR5») — берём первую часть
+    board_socket = board_chipset.split(',')[0].strip()
+    # Сокеты пишут то как «AM5», то как «Socket AM5»
+    board_socket = board_socket.replace('SOCKET', '').strip()
+
+    compatible = cpu_socket == board_socket
+    if compatible:
+        message = "Процессор и материнская плата совместимы (сокет %s)" % cpu_socket
+    else:
+        message = ("Несовместимо: процессор %s не подходит к плате %s"
+                   % (cpu_socket, board_socket or board_chipset))
+    return {"compatible": compatible, "socket": cpu_socket,
+            "chipset": board_socket or board_chipset, "message": message}
+
+
+def check_build_compatibility(buyer_id):
+    """
+    Проверить совместимость по всем заказам покупателя.
+
+    В каждом заказе ищем процессор и материнскую плату и сверяем их сокеты.
+    Возвращает список заказов с найденными парами и вердиктом.
+    """
+    orders = get_buyer_orders(buyer_id)
+    report = []
+    for order in orders:
+        cpu = next((i for i in order["composition"]
+                    if i["category"] == "Процессоры"), None)
+        board = next((i for i in order["composition"]
+                      if i["category"] == "Материнские платы"), None)
+        if not cpu or not board:
+            continue
+        cpu_row = _fetch("SELECT [Сокет] FROM [Товар] WHERE [Название] = ?",
+                         (cpu["product_name"],), one=True)
+        board_row = _fetch("SELECT [Чипсет] FROM [Товар] WHERE [Название] = ?",
+                           (board["product_name"],), one=True)
+        result = check_compatibility(cpu_row[0] if cpu_row else '',
+                                     board_row[0] if board_row else '')
+        report.append({
+            "order_id": order["id"],
+            "cpu": cpu["product_name"],
+            "board": board["product_name"],
+            "compatible": result["compatible"],
+            "message": result["message"],
+        })
+    return report
+
+
+# ---------------------------------------------------------------------------
 # Авторизация и регистрация покупателя
 # ---------------------------------------------------------------------------
 
@@ -208,8 +247,8 @@ def authenticate_buyer(email, password):
     """
     Проверка учётных данных покупателя. Возвращает (код, ФИО) или None.
 
-    Пароль хранится как хеш (werkzeug, pbkdf2/scrypt + соль), поэтому
-    сравнение идёт через check_password_hash, а не в SQL.
+    Пароль лежит хешем (werkzeug, с солью), поэтому сравниваем через
+    check_password_hash, а не в SQL.
     """
     row = _fetch("SELECT [КодПокупателя], [ФИО], [Пароль] FROM [Покупатель] "
                  "WHERE [Почта] = ?", (str(email),), one=True)
@@ -221,12 +260,7 @@ def authenticate_buyer(email, password):
 
 
 def register_buyer(fio, email, password, phone, birthday):
-    """
-    Добавить нового покупателя (INSERT с параметрами).
-
-    Пароль сохраняется как хеш; значения валидируются (аналог CHECK,
-    т.к. Access не поддерживает CHECK в SQL).
-    """
+    """Добавить покупателя. Пароль сохраняется хешем, почта проверяется."""
     if not fio or not email or not password:
         raise ValueError("ФИО, почта и пароль обязательны")
     email = str(email).strip()
@@ -246,23 +280,16 @@ def register_buyer(fio, email, password, phone, birthday):
 
 
 # ---------------------------------------------------------------------------
-# Оформление заказа (две таблицы в одной транзакции)
+# Оформление заказа
 # ---------------------------------------------------------------------------
 
 def create_order(buyer_id, product_id, quantity, pay_method):
     """
-    Создать заказ, позицию И уменьшить склад — всё в ОДНОЙ транзакции.
+    Создать заказ, его позицию и списать остаток — в одной транзакции.
 
-    Порядок:
-      1) читаем цену и остаток из [Товар] (клиенту доверять нельзя);
-      2) валидация (аналог CHECK, т.к. Access не поддерживает CHECK в SQL):
-         цена > 0, количество > 0, остаток достаточен;
-      3) INSERT в [Заказ];
-      4) номер заказа (MAX по покупателю);
-      5) INSERT в [ПозицияЗаказа] (цена позиции = цена × количество);
-      6) UPDATE [Товар] — списание проданного количества (отдельным курсором:
-         после SELECT на исходном курсоре Access не применяет UPDATE);
-      7) commit() — всё разом; при ошибке rollback.
+    Цену и остаток читаем из [Товар] (клиенту не доверяем), затем
+    проверяем значения и выполняем INSERT в [Заказ], INSERT в
+    [ПозицияЗаказа] и UPDATE остатка. При ошибке — rollback.
     """
     product = _fetch("SELECT [Цена], [Остаток] FROM [Товар] WHERE [КодТовара] = ?",
                      (int(product_id),), one=True)
@@ -273,7 +300,6 @@ def create_order(buyer_id, product_id, quantity, pay_method):
     stock = int(product[1] or 0)
     quantity = int(quantity)
 
-    # --- Валидация (аналог CHECK: Цена>0, Остаток>=0, Количество>0) ---
     if unit_price <= 0:
         raise ValueError("Некорректная цена товара")
     if quantity <= 0:
@@ -286,32 +312,30 @@ def create_order(buyer_id, product_id, quantity, pay_method):
     conn = _connect()
     try:
         cur = conn.cursor()
-        # 1) Сам заказ
         cur.execute("""
             INSERT INTO [Заказ]
             ([КодПокупателя], [ДатаЗаказа], [СпособОплаты], [СуммаЗаказа], [СтатусЗаказа])
             VALUES (?, Date(), ?, ?, ?)
         """, (int(buyer_id), str(pay_method), total_sum, 'Оплачен'))
 
-        # 2) Номер только что созданного заказа этого покупателя
+        # Номер только что созданного заказа этого покупателя
         cur.execute("SELECT MAX([НомерЗаказа]) FROM [Заказ] WHERE [КодПокупателя] = ?",
                     (int(buyer_id),))
         order_id = int(cur.fetchone()[0])
 
-        # 3) Позиция заказа: количество и цена позиции = цена товара × количество
         cur.execute("""
             INSERT INTO [ПозицияЗаказа]
             ([НомерЗаказа], [КодТовара], [Количество], [ЦенаПозиции])
             VALUES (?, ?, ?, ?)
         """, (order_id, int(product_id), quantity, total_sum))
 
-        # 4) Движение склада: списание проданного количества (отдельный курсор)
+        # Списание остатка — отдельным курсором: на исходном после SELECT
+        # Access не применяет UPDATE
         cur2 = conn.cursor()
         cur2.execute("UPDATE [Товар] SET [Остаток] = [Остаток] - ? WHERE [КодТовара] = ?",
                      (quantity, int(product_id)))
         cur2.close()
 
-        # 5) Фиксируем все операции одной транзакцией
         conn.commit()
         return order_id
     except Exception:
@@ -321,187 +345,12 @@ def create_order(buyer_id, product_id, quantity, pay_method):
         conn.close()
 
 
-# ---------------------------------------------------------------------------
-# АНАЛИТИКА: агрегаты, группировки, топ-N и подзапросы
-# ---------------------------------------------------------------------------
-
-def analytics_summary():
-    """
-    Общие показатели магазина одним запросом с агрегатными функциями:
-    количество заказов, общая выручка, средний чек, минимальная и
-    максимальная сумма заказа.
-    """
-    row = _fetch("""
-        SELECT COUNT(*), SUM([СуммаЗаказа]), AVG([СуммаЗаказа]),
-               MIN([СуммаЗаказа]), MAX([СуммаЗаказа])
-        FROM [Заказ]
-    """, one=True)
-    return {
-        "total_orders": int(row[0] or 0),
-        "total_revenue": float(row[1] or 0),
-        "avg_check": float(row[2] or 0),
-        "min_check": float(row[3] or 0),
-        "max_check": float(row[4] or 0),
-    }
-
-
-def analytics_top_products(limit=5):
-    """
-    ТОП комплектующих по выручке: сколько штук продано и на какую сумму.
-
-    Демонстрирует GROUP BY по товару + агрегаты SUM/COUNT + сортировку
-    и ограничение вывода. В Access вместо LIMIT используется TOP N
-    в списке SELECT.
-    """
-    sql = f"""
-        SELECT TOP {int(limit)} t.[Название], t.[Производитель],
-               SUM(p.[Количество]) AS [Продано],
-               SUM(p.[ЦенаПозиции]) AS [Выручка]
-        FROM [Товар] t
-        INNER JOIN [ПозицияЗаказа] p ON t.[КодТовара] = p.[КодТовара]
-        GROUP BY t.[Название], t.[Производитель]
-        ORDER BY SUM(p.[ЦенаПозиции]) DESC
-    """
-    rows = _fetch(sql)
-    return [{"product": str(r[0]), "manufacturer": str(r[1] or '—'),
-             "sold": int(r[2] or 0), "revenue": float(r[3] or 0)} for r in rows]
-
-
-def analytics_by_category():
-    """
-    Продажи по категориям комплектующих (процессоры, видеокарты, память …).
-
-    Демонстрирует соединение ТРЁХ таблиц ([Категория] + [Товар] +
-    [ПозицияЗаказа]) и GROUP BY по названию категории: продажи товаров
-    «свёртываются» до уровня категории.
-    """
-    sql = """
-        SELECT k.[Название], COUNT(p.[КодПозиции]) AS [Позиций],
-               SUM(p.[Количество]) AS [Продано],
-               SUM(p.[ЦенаПозиции]) AS [Выручка]
-        FROM ([Категория] k
-            INNER JOIN [Товар] t ON k.[КодКатегории] = t.[КодКатегории])
-            INNER JOIN [ПозицияЗаказа] p ON t.[КодТовара] = p.[КодТовара]
-        GROUP BY k.[Название]
-        HAVING SUM(p.[ЦенаПозиции]) > 0
-        ORDER BY SUM(p.[ЦенаПозиции]) DESC
-    """
-    rows = _fetch(sql)
-    return [{"category": str(r[0]), "positions": int(r[1] or 0),
-             "sold": int(r[2] or 0), "revenue": float(r[3] or 0)} for r in rows]
-
-
-def analytics_by_manufacturer():
-    """
-    Выручка по производителям комплектующих (Intel, AMD, NVIDIA …).
-
-    Демонстрирует GROUP BY по текстовому полю [Товар].[Производитель]
-    с агрегатами и сортировкой по убыванию выручки.
-    """
-    sql = """
-        SELECT t.[Производитель], COUNT(p.[КодПозиции]) AS [Позиций],
-               SUM(p.[Количество]) AS [Продано],
-               SUM(p.[ЦенаПозиции]) AS [Выручка]
-        FROM [Товар] t
-        INNER JOIN [ПозицияЗаказа] p ON t.[КодТовара] = p.[КодТовара]
-        GROUP BY t.[Производитель]
-        ORDER BY SUM(p.[ЦенаПозиции]) DESC
-    """
-    rows = _fetch(sql)
-    return [{"manufacturer": str(r[0] or '—'), "positions": int(r[1] or 0),
-             "sold": int(r[2] or 0), "revenue": float(r[3] or 0)} for r in rows]
-
-
-def analytics_top_buyers(limit=5):
-    """
-    Самые активные покупатели по сумме заказов.
-
-    Демонстрирует GROUP BY по покупателю и ПОДЗАПРОС в скобках:
-    в выборку попадают только те покупатели, чья сумма заказов выше
-    средней по магазину (подзапрос считается по [Заказ]).
-    """
-    sql = f"""
-        SELECT TOP {int(limit)} p.[ФИО], COUNT(z.[НомерЗаказа]) AS [Заказов],
-               SUM(z.[СуммаЗаказа]) AS [Сумма]
-        FROM [Покупатель] p
-        INNER JOIN [Заказ] z ON p.[КодПокупателя] = z.[КодПокупателя]
-        GROUP BY p.[ФИО]
-        HAVING SUM(z.[СуммаЗаказа]) > (SELECT AVG([СуммаЗаказа]) FROM [Заказ])
-        ORDER BY SUM(z.[СуммаЗаказа]) DESC
-    """
-    rows = _fetch(sql)
-    return [{"buyer": str(r[0]), "orders": int(r[1] or 0),
-             "total": float(r[2] or 0)} for r in rows]
-
-
-def analytics_payment_methods():
-    """
-    Распределение заказов по способам оплаты.
-
-    Демонстрирует GROUP BY по строковому полю + COUNT + SUM:
-    видно, каким способом оплаты чаще платят и на какую сумму.
-    """
-    sql = """
-        SELECT [СпособОплаты], COUNT(*) AS [Заказов], SUM([СуммаЗаказа]) AS [Сумма]
-        FROM [Заказ]
-        GROUP BY [СпособОплаты]
-        ORDER BY COUNT(*) DESC
-    """
-    rows = _fetch(sql)
-    return [{"method": str(r[0] or '—'), "count": int(r[1] or 0),
-             "total": float(r[2] or 0)} for r in rows]
-
-
-def analytics_low_stock(threshold=15):
-    """
-    Комплектующие с остатком ниже порога (складская аналитика).
-
-    WHERE + ORDER BY — простая, но полезная выборка для магазина:
-    показывает позиции, которые пора пополнять.
-    """
-    sql = """
-        SELECT t.[Название], t.[Производитель], k.[Название] AS [Категория],
-               t.[Остаток]
-        FROM ([Товар] t
-            LEFT JOIN [Категория] k ON t.[КодКатегории] = k.[КодКатегории])
-        WHERE t.[Остаток] < ?
-        ORDER BY t.[Остаток]
-    """
-    rows = _fetch(sql, (int(threshold),))
-    return [{"name": str(r[0]), "manufacturer": str(r[1] or '—'),
-             "category": str(r[2] or '—'), "stock": int(r[3] or 0)} for r in rows]
-
-
-def analytics_stock_value():
-    """
-    Стоимость товарных остатков на складе (цена × остаток, всего).
-
-    Агрегат SUM по вычисляемому выражению.
-    """
-    row = _fetch("SELECT SUM([Цена] * [Остаток]) FROM [Товар]", one=True)
-    return float(row[0] or 0) if row else 0.0
-
-
-def get_schema_version():
-    """
-    Версия схемы из служебной таблицы _SchemaInfo — «паспорт» базы,
-    основа для будущих миграций.
-    """
-    try:
-        row = _fetch("SELECT TOP 1 [Версия], [ДатаСоздания] FROM [_SchemaInfo]", one=True)
-        if row:
-            return {"version": str(row[0]), "created": str(row[1])}
-    except Exception:
-        pass
-    return {"version": "не задана", "created": ""}
-
-
 def cancel_order(order_id):
     """
-    Отменить заказ: вернуть проданные позиции на склад (UPDATE) и удалить заказ.
+    Отменить заказ: вернуть проданные позиции на склад и удалить заказ.
 
-    Всё — в одной транзакции. Позиции перебираем в Python и обновляем склад
-    отдельным курсором (Access не применяет UPDATE на курсоре после SELECT).
+    Всё в одной транзакции. Остаток обновляем отдельным курсором — Access
+    не применяет UPDATE на курсоре после SELECT.
     """
     conn = _connect()
     try:
@@ -524,13 +373,128 @@ def cancel_order(order_id):
         conn.close()
 
 
-def analytics_stock_movement():
-    """
-    Движение склада: сколько каждой позиции продано (по позициям заказов).
+# ---------------------------------------------------------------------------
+# Аналитика: агрегаты, группировки, топ-N, подзапросы
+# ---------------------------------------------------------------------------
 
-    GROUP BY по товару из [ПозицияЗаказа] — реальное движение, а не
-    статичный остаток.
+def analytics_summary():
+    """Общие показатели магазина: число заказов, выручка, средний, мин. и макс. чек."""
+    row = _fetch("""
+        SELECT COUNT(*), SUM([СуммаЗаказа]), AVG([СуммаЗаказа]),
+               MIN([СуммаЗаказа]), MAX([СуммаЗаказа])
+        FROM [Заказ]
+    """, one=True)
+    return {
+        "total_orders": int(row[0] or 0),
+        "total_revenue": float(row[1] or 0),
+        "avg_check": float(row[2] or 0),
+        "min_check": float(row[3] or 0),
+        "max_check": float(row[4] or 0),
+    }
+
+
+def analytics_top_products(limit=5):
+    """Топ товаров по выручке: продано штук и на какую сумму (GROUP BY + TOP N)."""
+    sql = f"""
+        SELECT TOP {int(limit)} t.[Название], t.[Производитель],
+               SUM(p.[Количество]) AS [Продано],
+               SUM(p.[ЦенаПозиции]) AS [Выручка]
+        FROM [Товар] t
+        INNER JOIN [ПозицияЗаказа] p ON t.[КодТовара] = p.[КодТовара]
+        GROUP BY t.[Название], t.[Производитель]
+        ORDER BY SUM(p.[ЦенаПозиции]) DESC
     """
+    rows = _fetch(sql)
+    return [{"product": str(r[0]), "manufacturer": str(r[1] or '—'),
+             "sold": int(r[2] or 0), "revenue": float(r[3] or 0)} for r in rows]
+
+
+def analytics_by_category():
+    """Продажи по категориям (JOIN трёх таблиц + GROUP BY по категории)."""
+    sql = """
+        SELECT k.[Название], COUNT(p.[КодПозиции]) AS [Позиций],
+               SUM(p.[Количество]) AS [Продано],
+               SUM(p.[ЦенаПозиции]) AS [Выручка]
+        FROM ([Категория] k
+            INNER JOIN [Товар] t ON k.[КодКатегории] = t.[КодКатегории])
+            INNER JOIN [ПозицияЗаказа] p ON t.[КодТовара] = p.[КодТовара]
+        GROUP BY k.[Название]
+        HAVING SUM(p.[ЦенаПозиции]) > 0
+        ORDER BY SUM(p.[ЦенаПозиции]) DESC
+    """
+    rows = _fetch(sql)
+    return [{"category": str(r[0]), "positions": int(r[1] or 0),
+             "sold": int(r[2] or 0), "revenue": float(r[3] or 0)} for r in rows]
+
+
+def analytics_by_manufacturer():
+    """Выручка по производителям (GROUP BY по текстовому полю + агрегаты)."""
+    sql = """
+        SELECT t.[Производитель], COUNT(p.[КодПозиции]) AS [Позиций],
+               SUM(p.[Количество]) AS [Продано],
+               SUM(p.[ЦенаПозиции]) AS [Выручка]
+        FROM [Товар] t
+        INNER JOIN [ПозицияЗаказа] p ON t.[КодТовара] = p.[КодТовара]
+        GROUP BY t.[Производитель]
+        ORDER BY SUM(p.[ЦенаПозиции]) DESC
+    """
+    rows = _fetch(sql)
+    return [{"manufacturer": str(r[0] or '—'), "positions": int(r[1] or 0),
+             "sold": int(r[2] or 0), "revenue": float(r[3] or 0)} for r in rows]
+
+
+def analytics_top_buyers(limit=5):
+    """Покупатели с суммой заказов выше средней (подзапрос + GROUP BY)."""
+    sql = f"""
+        SELECT TOP {int(limit)} p.[ФИО], COUNT(z.[НомерЗаказа]) AS [Заказов],
+               SUM(z.[СуммаЗаказа]) AS [Сумма]
+        FROM [Покупатель] p
+        INNER JOIN [Заказ] z ON p.[КодПокупателя] = z.[КодПокупателя]
+        GROUP BY p.[ФИО]
+        HAVING SUM(z.[СуммаЗаказа]) > (SELECT AVG([СуммаЗаказа]) FROM [Заказ])
+        ORDER BY SUM(z.[СуммаЗаказа]) DESC
+    """
+    rows = _fetch(sql)
+    return [{"buyer": str(r[0]), "orders": int(r[1] or 0),
+             "total": float(r[2] or 0)} for r in rows]
+
+
+def analytics_payment_methods():
+    """Распределение заказов по способам оплаты (GROUP BY + COUNT + SUM)."""
+    sql = """
+        SELECT [СпособОплаты], COUNT(*) AS [Заказов], SUM([СуммаЗаказа]) AS [Сумма]
+        FROM [Заказ]
+        GROUP BY [СпособОплаты]
+        ORDER BY COUNT(*) DESC
+    """
+    rows = _fetch(sql)
+    return [{"method": str(r[0] or '—'), "count": int(r[1] or 0),
+             "total": float(r[2] or 0)} for r in rows]
+
+
+def analytics_low_stock(threshold=15):
+    """Позиции с остатком ниже порога — что пора пополнять (WHERE + ORDER BY)."""
+    sql = """
+        SELECT t.[Название], t.[Производитель], k.[Название] AS [Категория],
+               t.[Остаток]
+        FROM ([Товар] t
+            LEFT JOIN [Категория] k ON t.[КодКатегории] = k.[КодКатегории])
+        WHERE t.[Остаток] < ?
+        ORDER BY t.[Остаток]
+    """
+    rows = _fetch(sql, (int(threshold),))
+    return [{"name": str(r[0]), "manufacturer": str(r[1] or '—'),
+             "category": str(r[2] or '—'), "stock": int(r[3] or 0)} for r in rows]
+
+
+def analytics_stock_value():
+    """Стоимость товарных остатков на складе (SUM по цене × остатку)."""
+    row = _fetch("SELECT SUM([Цена] * [Остаток]) FROM [Товар]", one=True)
+    return float(row[0] or 0) if row else 0.0
+
+
+def analytics_stock_movement():
+    """Движение склада: сколько каждой позиции продано (GROUP BY по товару)."""
     sql = """
         SELECT t.[Название], t.[Остаток] AS [ОстатокСейчас],
                SUM(p.[Количество]) AS [Продано],
@@ -547,12 +511,10 @@ def analytics_stock_movement():
 
 def check_order_integrity():
     """
-    ПРОВЕРКА ЦЕЛОСТНОСТИ ДАННЫХ: заказы, у которых сумма в «шапке»
-    не совпадает с суммой его позиций.
+    Заказы, у которых сумма в шапке не совпадает с суммой позиций.
 
-    Коррелированный подзапрос в WHERE: для каждого заказа отдельно
-    считается SUM([ЦенаПозиции]) по [ПозицияЗаказа]. В согласованных
-    данных результат пуст — это признак корректности базы.
+    Коррелированный подзапрос в WHERE: для каждого заказа отдельно считается
+    SUM([ЦенаПозиции]) по [ПозицияЗаказа]. На согласованных данных список пуст.
     """
     sql = """
         SELECT z.[НомерЗаказа], z.[СуммаЗаказа],
@@ -567,18 +529,23 @@ def check_order_integrity():
              "items_sum": float(r[2] or 0)} for r in rows]
 
 
+def get_schema_version():
+    """Версия схемы из служебной таблицы _SchemaInfo."""
+    try:
+        row = _fetch("SELECT TOP 1 [Версия], [ДатаСоздания] FROM [_SchemaInfo]", one=True)
+        if row:
+            return {"version": str(row[0]), "created": str(row[1])}
+    except Exception:
+        pass
+    return {"version": "не задана", "created": ""}
+
+
 # ---------------------------------------------------------------------------
-# КЭШ АНАЛИТИКИ (замена materialized view)
+# Кэш аналитики
 # ---------------------------------------------------------------------------
 
 def _ensure_cache_table():
-    """
-    Создать служебную таблицу кэша агрегатов, если её ещё нет.
-
-    В Access нет MATERIALIZED VIEW, поэтому роль материализованного
-    представления играет обычная таблица _AnalyticsCache: в неё один раз
-    пишется сводка, а отчёты читают готовые числа — без полного скана.
-    """
+    """Создать таблицу кэша агрегатов, если её ещё нет."""
     conn = _connect()
     cur = conn.cursor()
     try:
@@ -598,19 +565,14 @@ def _ensure_cache_table():
 
 
 def refresh_analytics_cache():
-    """
-    Пересчитать сводку и записать её в кэш (аналог REFRESH MATERIALIZED VIEW).
-
-    Тяжёлый агрегатный запрос выполняется один раз, результат кладётся
-    в _AnalyticsCache; последующие отчёты читают кэш без полного скана.
-    """
+    """Пересчитать сводку и записать её в кэш."""
     _ensure_cache_table()
     s = analytics_summary()
     top = analytics_top_products(1)
     conn = _connect()
     cur = conn.cursor()
     cur.execute("DELETE FROM [_AnalyticsCache]")
-    for name, val in [("ВсегоЗаписей", s["total_orders"] if "total_orders" in s else s.get("total_bookings", 0)),
+    for name, val in [("ВсегоЗаписей", s["total_orders"]),
                       ("Выручка", s["total_revenue"]),
                       ("СреднийЧек", s["avg_check"]),
                       ("ТопЗначение", top[0]["revenue"] if top else 0)]:
@@ -623,9 +585,7 @@ def refresh_analytics_cache():
 
 
 def get_cached_summary():
-    """
-    Прочитать сводку из кэша (без пересчёта); если пусто — наполнить.
-    """
+    """Прочитать сводку из кэша; если пусто — наполнить."""
     _ensure_cache_table()
     rows = _fetch("SELECT [Показатель], [Значение], [Обновлено] "
                   "FROM [_AnalyticsCache]")
